@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Form Mirror</title>
+<style>
+/*
+VOICE: playful, quiet, a toy you poke at
+IDEA: a mirror built out of the browser's own form controls
+PICTURE: the live grid of native controls is the whole screen
+COLOUR and TYPE: paper white stage so native controls read true; ink chips; Inter
+LAYOUT: full-bleed stage, one floating control dock at the bottom, safe-area aware
+*/
+:root{color-scheme:light dark;--bg:light-dark(#fbfaf7,#121212);--ink:light-dark(#16161a,#ececec);--dock:light-dark(#ffffffee,#1d1d1fee);--line:light-dark(#0002,#fff2)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden}
+body{background:var(--bg);color:var(--ink);font:14px/1.4 Inter,system-ui,-apple-system,"Hiragino Sans",sans-serif}
+#stage{position:fixed;inset:0;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  display:grid;place-content:center;color-scheme:light;background:#fbfaf7;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+#grid{display:grid;line-height:0}
+#grid>*{margin:0;padding:0;display:block;pointer-events:none}
+#grid input[type=checkbox],#grid input[type=radio]{accent-color:#16161a}
+#grid input[type=range]{accent-color:#16161a}
+#ascii{margin:0;border:0;resize:none;background:#fbfaf7;color:#16161a;font:var(--fs,10px)/1 ui-monospace,Menlo,monospace;letter-spacing:0;overflow:hidden;white-space:pre;outline:none}
+
+#dock{position:fixed;left:50%;bottom:calc(10px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:5;
+  width:min(680px,calc(100vw - 16px));background:var(--dock);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  border:1px solid var(--line);border-radius:16px;padding:8px;box-shadow:0 10px 30px #0003;display:grid;gap:6px;transition:transform .25s,opacity .25s}
+#dock.hide{transform:translate(-50%,calc(100% + 20px));opacity:0}
+.chips{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;scroll-snap-type:x proximity}
+.chips::-webkit-scrollbar{display:none}
+button,.btn{flex:none;font:inherit;font-size:14px;min-height:40px;padding:0 13px;border-radius:10px;border:1px solid var(--line);
+  background:transparent;color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;gap:6px;scroll-snap-align:start}
+button:focus-visible,.btn:focus-within{outline:2px solid #2f6bff;outline-offset:2px}
+button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.row label{display:inline-flex;align-items:center;gap:6px;font-size:13px;padding:0 4px}
+input[type=range].ui{width:110px;accent-color:var(--ink)}
+#msg{font-size:12px;opacity:.7;padding:0 4px}
+#show{position:fixed;right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));z-index:4;
+  background:var(--dock);backdrop-filter:blur(10px)}
+@media (prefers-reduced-motion:reduce){#dock{transition:none}}
+</style>
+</head>
+<body>
+<div id="stage"><div id="grid"></div></div>
+
+<button id="show" aria-label="操作パネルを表示">☰</button>
+<div id="dock">
+  <div class="chips" id="tools"></div>
+  <div class="row">
+    <button id="cam">カメラ</button>
+    <button id="flip" title="前後カメラ切替">⇄</button>
+    <label class="btn">写真・動画<input type="file" id="file" accept="image/*,video/*" hidden></label>
+    <button id="freeze">止める</button>
+    <label>細かさ <input class="ui" type="range" id="size" min="0" max="100" value="60"></label>
+    <button id="hide" aria-label="操作パネルを隠す">▾</button>
+  </div>
+  <div id="msg">表示する部品を選んでください。画面をタップすると、その場で止まります。</div>
+</div>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const stage = $('stage'), grid = $('grid'), msg = $('msg');
+const BAYER = [0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5].map(v => (v + .5) / 16);
+const isPhone = matchMedia('(max-width:600px)').matches;
+
+// Each tool: cell size (px at scale 1), element cap, factory, and how a 0..1 brightness (+rgb) lands on it.
+const dith = (b,x,y) => b < BAYER[(x&3)+((y&3)<<2)] ? 1 : 0;
+const TOOLS = [
+  { id:'checkbox', label:'☑ チェック', w:13, h:13, cap:9000,
+    make(){ const e=document.createElement('input'); e.type='checkbox'; return e; },
+    q:dith, put(e,v){ e.checked=!!v; } },
+  { id:'radio', label:'◉ ラジオ', w:13, h:13, cap:9000,
+    make(){ const e=document.createElement('input'); e.type='radio'; return e; },
+    q:dith, put(e,v){ e.checked=!!v; } },
+  { id:'ascii', label:'A テキスト', w:6, h:10, cap:30000, text:true },
+];
+
+let tool = TOOLS[0], cols = 0, rows = 0, cw = 0, ch = 0, els = [], last = [], area;
+const can = document.createElement('canvas'), cx = can.getContext('2d', { willReadFrequently:true });
+const RAMP = '@%#W*+=-:. ';
+
+function layout(){
+  const vw = innerWidth, vh = innerHeight;
+  const fine = +$('size').value / 100;          // 0 = coarse, 1 = fine
+  let s = 1.9 - fine * 1.3;                      // scale factor for cell size
+  if (isPhone) s *= .85;
+  const fit = () => { cw = Math.max(4, Math.round(tool.w * s)); ch = Math.max(4, Math.round(tool.h * s));
+    cols = Math.floor(vw / cw); rows = Math.floor(vh / ch); };
+  fit();
+  while (cols * rows > tool.cap) { s *= 1.06; fit(); }
+  can.width = cols; can.height = rows;
+  last = new Array(cols * rows).fill(null);
+  if (tool.text) {
+    const ta = document.createElement('textarea');
+    ta.id = 'ascii'; ta.readOnly = true; ta.tabIndex = -1; ta.setAttribute('aria-label','テキストの鏡');
+    ta.style.setProperty('--fs', ch + 'px');
+    ta.style.width = cols * cw + 'px'; ta.style.height = rows * ch + 'px';
+    grid.style.gridTemplateColumns = '';
+    grid.replaceChildren(ta); area = ta; els = [];
+    // measure the real monospace advance so columns line up
+    const m = document.createElement('canvas').getContext('2d');
+    m.font = `${ch}px ui-monospace,Menlo,monospace`;
+    const adv = m.measureText('M').width || ch * .6;
+    cols = Math.floor(vw / adv); can.width = cols; cw = adv;
+    ta.style.width = Math.ceil(cols * adv) + 'px';
+    return;
+  }
+  area = null;
+  grid.style.gridTemplateColumns = `repeat(${cols}, ${cw}px)`;
+  const f = document.createDocumentFragment();
+  els = new Array(cols * rows);
+  for (let i = 0; i < els.length; i++) {
+    const e = tool.make(); e.tabIndex = -1; e.setAttribute('aria-hidden','true');
+    e.style.width = cw + 'px'; e.style.height = ch + 'px';
+    els[i] = e; f.appendChild(e);
+  }
+  grid.replaceChildren(f);
+}
+
+// ---------- sources ----------
+const video = Object.assign(document.createElement('video'), { muted:true, playsInline:true, loop:true });
+video.setAttribute('playsinline','');
+let img = null, stream = null, facing = 'user', mirror = false, frozen = false;
+
+async function startCam(){
+  stopCam();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:facing, width:{ideal:640}, height:{ideal:480} }, audio:false });
+    video.removeAttribute('src'); video.srcObject = stream; img = null; mirror = facing === 'user';
+    await video.play();
+    say('カメラで映しています。');
+    $('cam').classList.add('on');
+  } catch (e) {
+    say('ここではカメラが使えません。「写真・動画」から選ぶと、スマホならその場で撮影もできます。');
+  }
+}
+function stopCam(){ if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } $('cam').classList.remove('on'); }
+function say(t){ msg.textContent = t; }
+
+$('cam').onclick = startCam;
+$('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; startCam(); };
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  stopCam(); const url = URL.createObjectURL(f); mirror = false;
+  if (f.type.startsWith('image')) {
+    const im = new Image(); im.onload = () => { img = im; video.removeAttribute('src'); video.srcObject = null; say('写真を映しています。'); }; im.src = url;
+  } else {
+    img = null; video.srcObject = null; video.src = url; video.play().catch(()=>{}); say('動画を映しています。');
+  }
+};
+const toggleFreeze = () => {
+  frozen = !frozen; $('freeze').classList.toggle('on', frozen); $('freeze').textContent = frozen ? '再開' : '止める';
+  if (!stream && video.src) video[frozen ? 'pause' : 'play']().catch?.(()=>{});
+};
+$('freeze').onclick = toggleFreeze;
+stage.addEventListener('click', toggleFreeze);
+$('hide').onclick = () => $('dock').classList.add('hide');
+$('show').onclick = () => $('dock').classList.remove('hide');
+
+// demo source: soft moving shapes, so the page is alive before any camera or file
+function drawDemo(t){
+  const W = cols, H = rows;
+  cx.fillStyle = '#f4f1ea'; cx.fillRect(0, 0, W, H);
+  const balls = [[.3,.4,'#1b3a8a'],[.7,.55,'#c2402a'],[.5,.3,'#e6b422'],[.45,.75,'#2d7a4b']];
+  balls.forEach(([bx,by,c],k) => {
+    const x = (bx + Math.sin(t*.6 + k*1.9)*.22) * W, y = (by + Math.cos(t*.5 + k*1.3)*.2) * H;
+    const r = Math.min(W,H) * (.22 + .05*Math.sin(t + k));
+    const g = cx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, c); g.addColorStop(1, c + '00');
+    cx.fillStyle = g; cx.beginPath(); cx.arc(x, y, r, 0, 7); cx.fill();
+  });
+}
+
+function drawSource(t){
+  const src = img || ((video.srcObject || video.src) && video.readyState >= 2 ? video : null);
+  if (!src) { drawDemo(t); return true; }
+  const sw = src.videoWidth || src.naturalWidth, sh = src.videoHeight || src.naturalHeight;
+  const pw = cols * cw, ph = rows * ch;                 // stage size in real pixels
+  const sc = Math.max(pw / sw, ph / sh);
+  const dw = sw * sc / cw, dh = sh * sc / ch;           // in cell units (cells may be non-square)
+  cx.save();
+  if (mirror) { cx.translate(cols, 0); cx.scale(-1, 1); }
+  cx.drawImage(src, (cols - dw) / 2, (rows - dh) / 2, dw, dh);
+  cx.restore();
+  return false;
+}
+
+// ---------- frame ----------
+let lastMs = 0;
+function frame(ms){
+  requestAnimationFrame(frame);
+  if (frozen || ms - lastMs < 1000 / (tool.fps || 24)) return;
+  lastMs = ms;
+  const demo = drawSource(ms / 1000);
+  const d = cx.getImageData(0, 0, cols, rows).data;
+  const n = cols * rows;
+  // auto levels (skip for colour, which should stay true)
+  let lo = 255, hi = 0;
+  for (let i = 0; i < n; i++) { const l = d[i*4]*.299 + d[i*4+1]*.587 + d[i*4+2]*.114; if (l < lo) lo = l; if (l > hi) hi = l; }
+  const k = 1 / Math.max(30, hi - lo);
+  if (tool.text) {
+    let s = '';
+    for (let y = 0, i = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++, i++) {
+        const b = Math.min(1, Math.max(0, ((d[i*4]*.299 + d[i*4+1]*.587 + d[i*4+2]*.114) - lo) * k));
+        s += RAMP[Math.min(RAMP.length - 1, Math.floor(b * RAMP.length))];
+      }
+      if (y < rows - 1) s += '\n';
+    }
+    area.value = s;
+    return;
+  }
+  for (let y = 0, i = 0; y < rows; y++) for (let x = 0; x < cols; x++, i++) {
+    const b = Math.min(1, Math.max(0, ((d[i*4]*.299 + d[i*4+1]*.587 + d[i*4+2]*.114) - lo) * k));
+    const v = tool.q(b, x, y);
+    if (v !== last[i]) { last[i] = v; tool.put(els[i], v); }
+  }
+}
+
+// ---------- tool chips ----------
+TOOLS.forEach(t => {
+  const b = document.createElement('button');
+  b.textContent = t.label; b.dataset.id = t.id;
+  b.onclick = () => { tool = t; [...$('tools').children].forEach(c => c.classList.toggle('on', c === b)); layout(); };
+  $('tools').appendChild(b);
+});
+$('tools').firstChild.classList.add('on');
+$('size').addEventListener('input', layout);
+let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(layout, 150); });
+addEventListener('keydown', e => {
+  const n = +e.key; if (n >= 1 && n <= TOOLS.length) $('tools').children[n-1].click();
+  if (e.code === 'Space') { e.preventDefault(); toggleFreeze(); }
+});
+
+layout();
+requestAnimationFrame(frame);
+startCam();
+}
+</script>
+</body>
+</html>
